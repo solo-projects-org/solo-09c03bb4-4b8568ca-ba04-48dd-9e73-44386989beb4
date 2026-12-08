@@ -1,0 +1,217 @@
+{% extends "base.html" %}
+{% block title %}{{ session.name }} · 峰值核查{% endblock %}
+{% block content %}
+{% set v = last_ok if last_ok else latest %}
+
+<section class="card session-head">
+  <div class="session-head-main">
+    <h1>{{ session.name }}</h1>
+    <p class="muted">{{ session.note }}</p>
+    <div class="meta-chips">
+      <span class="chip">会话 T = {{ v.T if v else '—' }} 分钟（第 0…T 分钟末）</span>
+      <span class="chip">进闸读数 {{ in_rows|length }} 行</span>
+      <span class="chip">出闸读数 {{ out_rows|length }} 行</span>
+      <span class="chip">人工点数 {{ manual_rows|length }} 个</span>
+      <span class="chip">结论时间 {{ v.created_at if v else '尚未核查' }}</span>
+    </div>
+  </div>
+  <form method="post" action="{{ url_for('venue.verify_session', sid=session.id) }}" class="verify-form">
+    <button type="submit" class="btn btn-primary btn-lg">🔍 重新核查峰值</button>
+    <span class="muted small">按当前库内数据重算并保存新结论</span>
+  </form>
+</section>
+
+{% if latest and latest.status == 'conflict' %}
+<section class="card conflict-panel">
+  <h2>⚠️ 当前提交的数据无解</h2>
+  <ul class="conflict-list">
+    {% for c in latest.conflicts %}<li>{{ c }}</li>{% endfor %}
+  </ul>
+  <p class="muted">已保留上一次有效数据与结论（下方曲线）。请更正读数或人工点数后重新提交。</p>
+</section>
+{% endif %}
+
+{% if v %}
+<section id="result" class="result-grid">
+  <article class="card peak-card peak-min">
+    <header class="peak-card-head">
+      <div>
+        <h2>可达的最低峰值</h2>
+        <div class="peak-number"><span class="peak-value">{{ v.peak_min }}</span><span class="peak-unit">人</span></div>
+        <p class="peak-when">达到位置：{{ v.peak_min_text }}；该曲线是满足全部约束的一条合法整数补全曲线</p>
+      </div>
+      <span class="badge badge-min">P<sub>min</sub></span>
+    </header>
+    <div class="chart-wrap">{{ v.svg_min|safe }}</div>
+    <details class="minute-details">
+      <summary>查看最低峰曲线逐分钟人数（{{ v.curve_min|length }} 个分钟点）</summary>
+      <div class="table-scroll">
+        <table class="data-table minute-table">
+          <thead><tr><th>分钟末 t</th><th>N<sub>min</sub>(t) 人数</th></tr></thead>
+          <tbody>
+            {% for n in v.curve_min %}
+              <tr><td>{{ loop.index0 }}</td><td>{{ n }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </article>
+
+  <article class="card peak-card peak-max">
+    <header class="peak-card-head">
+      <div>
+        <h2>可达的最高峰值</h2>
+        <div class="peak-number"><span class="peak-value">{{ v.peak_max }}</span><span class="peak-unit">人</span></div>
+        <p class="peak-when">达到位置：{{ v.peak_max_text }}；该曲线是满足全部约束的一条合法整数补全曲线</p>
+      </div>
+      <span class="badge badge-max">P<sub>max</sub></span>
+    </header>
+    <div class="chart-wrap">{{ v.svg_max|safe }}</div>
+    <details class="minute-details">
+      <summary>查看最高峰曲线逐分钟人数（{{ v.curve_max|length }} 个分钟点）</summary>
+      <div class="table-scroll">
+        <table class="data-table minute-table">
+          <thead><tr><th>分钟末 t</th><th>N<sub>max</sub>(t) 人数</th></tr></thead>
+          <tbody>
+            {% for n in v.curve_max %}
+              <tr><td>{{ loop.index0 }}</td><td>{{ n }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </article>
+</section>
+
+<section class="card methodology">
+  <h2>结果怎么读</h2>
+  <p>
+    在场人数按 <code>N(t) = (进闸读数(t) − 进闸开场读数) − (出闸读数(t) − 出闸开场读数)</code>
+    计算。两次抄表之间未报的分钟读数只允许取<b>整数</b>，且每路累计数不递减；
+    每个分钟末 <code>N(t) ≥ 0</code>；人工点数所在分钟必须与登记值<b>精确相等</b>。
+  </p>
+  <p>
+    在上述全部约束下，对所有可能的整数逐分钟补全求极值：
+    <b>P<sub>min</sub> = min  max<sub>t</sub> N(t)</b> 是任何合法补全都能保证不超过的峰值下限；
+    <b>P<sub>max</sub> = max  max<sub>t</sub> N(t)</b> 是抄表与人工点允许出现的峰值上限。
+    两张图分别给出达到这两个极值的一条真实可行曲线（橙色菱形为人工点数，曲线在该分钟与其重合）。
+    若 <b>P<sub>max</sub> 明显大于 P<sub>min</sub></b>，说明稀疏抄表之间存在调度不确定性，
+    值班员可按最高峰值一侧优先调看录像。
+  </p>
+  <details>
+    <summary>查看合并逐分钟对照表（含人工点数）</summary>
+    <div class="table-scroll table-scroll-tall">
+      <table class="data-table minute-table">
+        <thead>
+          <tr><th>分钟末</th><th>最低峰曲线 N_min</th><th>最高峰曲线 N_max</th><th>人工点数</th><th>抄表定点（进/出）</th></tr>
+        </thead>
+        <tbody>
+          {% set in_map = dict(in_rows) %}
+          {% set out_map = dict(out_rows) %}
+          {% for r in table_rows %}
+            <tr class="{% if r.manual != '' %}row-manual{% endif %}">
+              <td>{{ r.minute }}</td>
+              <td>{{ r.min_curve }}</td>
+              <td>{{ r.max_curve }}</td>
+              <td>{% if r.manual != '' %}<strong>{{ r.manual }}</strong>{% else %}—{% endif %}</td>
+              <td class="muted small">
+                {% if r.minute in in_map %}进 {{ in_map[r.minute] }}{% endif %}
+                {% if r.minute in out_map %}出 {{ out_map[r.minute] }}{% endif %}
+                {% if r.minute not in in_map and r.minute not in out_map %}—{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+{% else %}
+<section class="card conflict-panel">
+  <h2>尚无有效核查结论</h2>
+  <p class="muted">请点击「重新核查峰值」，或更正数据后提交。</p>
+</section>
+{% endif %}
+
+<section id="data" class="data-grid">
+  <article class="card">
+    <h2>更正抄表读数</h2>
+    <p class="muted small">
+      直接修改读数后保存；系统会先用全部约束校验候选数据，
+      <b>若新数据无解则整表不写入</b>，并在页首列出冲突原因，原数据与结论保持不变。
+    </p>
+    <div class="reading-columns">
+      {% for gate, rows, label, color in [
+          ('in', in_rows, '进闸机', 'in'),
+          ('out', out_rows, '出闸机', 'out')] %}
+      <form method="post" action="{{ url_for('venue.update_readings', sid=session.id) }}" class="reading-form">
+        <h3 class="gate-title gate-{{ color }}">{{ label }}累计读数</h3>
+        <div class="table-scroll reading-scroll">
+          <table class="data-table edit-table">
+            <thead><tr><th>分钟</th><th>累计读数（整数）</th></tr></thead>
+            <tbody>
+              {% for m, val in rows %}
+                <tr>
+                  <td class="minute-cell">{{ m }}{% if m == 0 %}<span class="tag">开场</span>{% endif %}</td>
+                  <td>
+                    <input type="number" name="val_{{ gate }}_{{ m }}" value="{{ val }}"
+                           min="0" step="1" inputmode="numeric" required
+                           aria-label="{{ label }}第{{ m }}分钟读数">
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <button type="submit" class="btn btn-secondary btn-block">保存{{ label }}更正并核查</button>
+      </form>
+      {% endfor %}
+    </div>
+  </article>
+
+  <article class="card" id="manuals">
+    <h2>增改人工点数</h2>
+    <p class="muted small">人工点数是某分钟末的实际在场人数，核查时与曲线精确对齐。同一分钟重复登记按更新处理。</p>
+
+    <form method="post" action="{{ url_for('venue.add_manual', sid=session.id) }}" class="manual-add-form">
+      <label>第
+        <input type="number" name="minute" min="0" max="{{ max_minute }}" step="1" required placeholder="分钟号">
+        分钟末
+      </label>
+      <label>点数
+        <input type="number" name="count" min="0" step="1" required placeholder="人数">
+      </label>
+      <button type="submit" class="btn btn-primary">新增 / 改点</button>
+    </form>
+
+    <div class="manual-list">
+      {% if manual_rows %}
+        {% for m in manual_rows %}
+        <div class="manual-row">
+          <form method="post" action="{{ url_for('venue.update_manual', mid=m.id) }}" class="manual-edit-form">
+            <label class="manual-field">第
+              <input type="number" name="minute" value="{{ m.minute }}" min="0" max="{{ max_minute }}" step="1" required>
+              分钟末
+            </label>
+            <label class="manual-field">点数
+              <input type="number" name="count" value="{{ m.count }}" min="0" step="1" required>
+              人
+            </label>
+            <button type="submit" class="btn btn-secondary btn-small">保存更正</button>
+          </form>
+          <form method="post" action="{{ url_for('venue.delete_manual', mid=m.id) }}" class="manual-delete-form"
+                onsubmit="return confirm('确认删除第 {{ m.minute }} 分钟的人工点数（{{ m.count }} 人）？');">
+            <button type="submit" class="btn btn-danger-ghost btn-small">删除</button>
+          </form>
+        </div>
+        {% endfor %}
+      {% else %}
+        <p class="muted">暂无人工点数。添加后峰值区间会被进一步收紧。</p>
+      {% endif %}
+    </div>
+  </article>
+</section>
+
+{% include "upload_card.html" %}
+{% endblock %}

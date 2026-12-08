@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}展馆在场人数峰值核查 · 上传数据{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>用抄表记录复核在场人数峰值</h1>
+  <p class="lead">
+    上传进、出闸机的累计读数，系统按「开场以来进出差」逐分钟核算在场人数，
+    在所有整数补全且满足人工点数的可能曲线中，给出<b>可达的最低与最高峰值</b>，
+    并各附一条逐分钟人数曲线，帮助值班员判断是否需要调看录像。
+  </p>
+  <div class="hero-steps">
+    <div class="step"><b>1. 上传两表</b><span>进/出闸 CSV，开场与结束读数齐全</span></div>
+    <div class="step"><b>2. 对齐人工点</b><span>在核查页增改已有手工点数</span></div>
+    <div class="step"><b>3. 看峰值区间</b><span>Pmin / Pmax 与两条见证曲线</span></div>
+    <div class="step"><b>4. 冲突更正</b><span>无解即提示，保留原数据与结论</span></div>
+  </div>
+</section>
+
+{% include "upload_card.html" %}
+
+<section class="card">
+  <h2>没有数据？先看随附样例</h2>
+  <p class="muted">
+    Docker Compose 启动时会自动载入 <code>sample/</code> 下的 120 分钟样例
+    （进闸抄表于 0/30/60/90/120 分钟，出闸于 0/20/50/80/120 分钟，
+    人工点数位于第 45/75/100 分钟）。若你是手动启动且尚未播种，请执行：
+  </p>
+  <pre class="code-block">python -m app.seed     # 载入样例并完成首次核查
+python -m app           # 启动网页（默认 0.0.0.0:8000）</pre>
+</section>
+{% endblock %}

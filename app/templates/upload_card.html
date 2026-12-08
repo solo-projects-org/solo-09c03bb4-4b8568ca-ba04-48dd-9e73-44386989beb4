@@ -1,0 +1,31 @@
+<section class="card upload-card" id="upload">
+  <h2>上传进 / 出闸累计读数 CSV</h2>
+  <p class="muted">
+    每个 CSV 两列：<code>分钟号,读数</code>（可带表头）。第 0 分钟为开场读数；
+    进、出两表都须包含第 0 分钟开场行与同一结束分钟 T 的结束行（T ≤ 180），
+    中间抄表时刻可以错开。读数须为非负整数，且每路累计数按分钟不递减。
+  </p>
+  <form method="post" action="{{ url_for('venue.upload') }}" enctype="multipart/form-data"
+        class="upload-form">
+    <label class="field">
+      <span>会话名称（可选）</span>
+      <input type="text" name="name" maxlength="80" placeholder="例如：12 月 8 日午场核查">
+    </label>
+    <div class="upload-files">
+      <label class="file-drop">
+        <span class="file-title">进闸机读数 CSV</span>
+        <input type="file" name="in_file" accept=".csv,text/csv" required>
+        <span class="file-hint">示例列：0,1000 / 30,1120 …</span>
+      </label>
+      <label class="file-drop">
+        <span class="file-title">出闸机读数 CSV</span>
+        <input type="file" name="out_file" accept=".csv,text/csv" required>
+        <span class="file-hint">示例列：0,5000 / 20,5060 …</span>
+      </label>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">上传并核查峰值</button>
+      <span class="muted small">新数据若无解，将提示冲突且不会替换当前会话与结论。</span>
+    </div>
+  </form>
+</section>

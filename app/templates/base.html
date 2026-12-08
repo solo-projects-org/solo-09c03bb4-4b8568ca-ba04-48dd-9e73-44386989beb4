@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}展馆在场人数峰值核查{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('venue.index') }}">
+      <span class="brand-icon" aria-hidden="true">🏛️</span>
+      <span>展馆值班 · 在场人数峰值核查</span>
+    </a>
+    <nav class="topnav">
+      {% for s in nav_sessions %}
+        <a class="nav-link{% if session is defined and session and session.id == s.id %} active{% endif %}"
+           href="{{ url_for('venue.session_detail', sid=s.id) }}">
+          {{ s.name[:22] }}{% if s.name|length > 22 %}…{% endif %}
+        </a>
+      {% endfor %}
+      <a class="nav-link nav-cta" href="#upload">上传新 CSV</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <section class="flash-stack" aria-live="polite">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}">
+            <span class="flash-icon" aria-hidden="true">{% if category == 'conflict' %}⚠️{% else %}✅{% endif %}</span>
+            <div class="flash-body">{{ message }}</div>
+          </div>
+        {% endfor %}
+      </section>
+    {% endif %}
+  {% endwith %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <div class="container">
+    差分约束求解 · 整数补全 · 最低/最高可达峰值与见证曲线 · Flask + SQLite + Docker Compose
+    <span class="footer-sep">|</span>
+    规则：第 0 分钟开场空馆，时长 ≤ 180 分钟；两表均须有第 0 分钟开场与同 T 结束读数；
+    两路累计不递减；每分钟末在场人数非负且与人工点数精确一致。
+  </div>
+</footer>
+</body>
+</html>

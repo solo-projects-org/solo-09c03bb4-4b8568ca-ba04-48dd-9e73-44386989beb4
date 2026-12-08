@@ -1,0 +1,22 @@
+services:
+  venue-peak-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: venue-peak-check:1.0
+    container_name: venue-peak-check
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷中，容器重建后样例/更正数据保留
+      VENUE_DB: /data/venue.db
+      SECRET_KEY: ${SECRET_KEY:-venue-demo-secret-change-before-production}
+      PORT: "8000"
+      GUNICORN_WORKERS: "2"
+    volumes:
+      - venue_data:/data
+    restart: unless-stopped
+
+volumes:
+  venue_data:
+    name: venue-peak-check-data
