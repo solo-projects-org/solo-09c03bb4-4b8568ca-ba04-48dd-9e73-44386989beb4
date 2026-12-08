@@ -13,11 +13,12 @@
       <span class="chip">出闸读数 {{ out_rows|length }} 行</span>
       <span class="chip">人工点数 {{ manual_rows|length }} 个</span>
       <span class="chip">结论时间 {{ v.created_at if v else '尚未核查' }}</span>
+      <span class="chip" title="本次页面资料与结论所属的已提交快照">资料版本 {{ v.input_hash if v else '—' }}</span>
     </div>
   </div>
   <form method="post" action="{{ url_for('venue.verify_session', sid=session.id) }}" class="verify-form">
     <button type="submit" class="btn btn-primary btn-lg">🔍 重新核查峰值</button>
-    <span class="muted small">按当前库内数据重算并保存新结论</span>
+    <span class="muted small">按当时已生效的资料重算；与更正串行，旧资料的结果不会盖回</span>
   </form>
 </section>
 
@@ -138,8 +139,9 @@
   <article class="card">
     <h2>更正抄表读数</h2>
     <p class="muted small">
-      直接修改读数后保存；系统会先用全部约束校验候选数据，
-      <b>若新数据无解则整表不写入</b>，并在页首列出冲突原因，原数据与结论保持不变。
+      直接修改读数后保存；系统会把本次改动与<b>当时已生效</b>的其余资料一起核查，
+      有解才一并落库（资料与新峰值、曲线同时生效）；<b>若合起来无解则整表不写入</b>，
+      页首列出冲突原因，先入库的资料与结论保持不变。未改动的分钟以库内当前值为准。
     </p>
     <div class="reading-columns">
       {% for gate, rows, label, color in [
@@ -147,6 +149,9 @@
           ('out', out_rows, '出闸机', 'out')] %}
       <form method="post" action="{{ url_for('venue.update_readings', sid=session.id) }}" class="reading-form">
         <h3 class="gate-title gate-{{ color }}">{{ label }}累计读数</h3>
+        {% for m, val in rows %}
+        <input type="hidden" name="base_{{ gate }}_{{ m }}" value="{{ val }}">
+        {% endfor %}
         <div class="table-scroll reading-scroll">
           <table class="data-table edit-table">
             <thead><tr><th>分钟</th><th>累计读数（整数）</th></tr></thead>

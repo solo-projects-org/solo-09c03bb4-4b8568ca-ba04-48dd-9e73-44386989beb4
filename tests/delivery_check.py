@@ -99,6 +99,38 @@ def db_manual_id(db_path: str, minute: int) -> int:
         conn.close()
 
 
+def db_data_hash(db_path: str) -> str:
+    """与 app.db.dataset_hash 相同的规范哈希，独立从库里算。"""
+    import hashlib
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        readings = conn.execute(
+            "SELECT gate, minute, value FROM readings WHERE session_id=1").fetchall()
+        manuals = conn.execute(
+            "SELECT minute, count FROM manual_counts WHERE session_id=1").fetchall()
+    finally:
+        conn.close()
+    payload = json.dumps({
+        "in": sorted((r["minute"], r["value"]) for r in readings if r["gate"] == "in"),
+        "out": sorted((r["minute"], r["value"]) for r in readings if r["gate"] == "out"),
+        "man": sorted((m["minute"], m["count"]) for m in manuals),
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def db_latest_ok(db_path: str):
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute(
+            "SELECT peak_min, peak_max, input_hash FROM verifications "
+            "WHERE session_id=1 AND status='ok' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+
+
 def main() -> int:
     tmpdir = tempfile.mkdtemp(prefix="venue-delivery-")
     db_path = os.path.join(tmpdir, "venue.db")
@@ -337,6 +369,58 @@ def main() -> int:
     check("未知会话返回 404", client.get("/sessions/999").status_code == 404)
     r = client.get("/api/sessions/999/result?format=json")
     check("未知会话 API 返回 404 JSON", r.status_code == 404 and r.get_json()["ok"] is False)
+
+    # ---- 8. 升级遗留库自愈：查询只返回同一次已提交的资料与结论 ------------
+    # 8a. 旧版本一致库：结论缺 input_hash -> 首次查询后补齐，且与资料同属一次提交
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE verifications SET input_hash='' WHERE session_id=1")
+    conn.commit()
+    conn.close()
+    r = client.get("/sessions/1")
+    check("遗留库（结论缺哈希）页面 200", r.status_code == 200)
+    latest = db_latest_ok(db_path)
+    check("查询后结论已补齐资料哈希且与资料一致",
+          latest["input_hash"] != "" and latest["input_hash"] == db_data_hash(db_path),
+          f"hash={latest['input_hash']}")
+    r = client.get("/api/sessions/1/result")
+    api = r.get_json()
+    check("API 报出的资料版本与结论哈希一致",
+          api["data_hash"] == api["latest"]["input_hash"] == db_data_hash(db_path))
+
+    # 8b. 旧版本缺陷现场：资料已被更正（绕过应用直接改库模拟），
+    #     最新结论仍是旧资料所算 -> 首次查询即按当前资料重算并生效
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE readings SET value=1150 WHERE session_id=1 AND gate='in' AND minute=30")
+    conn.commit()
+    conn.close()
+    check("自愈前结论与资料确实不一致", db_latest_ok(db_path)["input_hash"] != db_data_hash(db_path))
+    r = client.get("/api/sessions/1/result")
+    api = r.get_json()
+    from app.solver import Reading as _R, ManualPoint as _M
+    expect = solve(
+        [_R(0, 1000), _R(30, 1150), _R(60, 1260), _R(90, 1400), _R(120, 1480)],
+        [_R(0, 5000), _R(20, 5060), _R(50, 5180), _R(80, 5300), _R(120, 5420)],
+        [_M(45, 90), _M(75, 110), _M(100, 70)],
+    )
+    check("自愈后 API 资料与结论同属一次提交",
+          api["data_hash"] == api["latest"]["input_hash"])
+    check("自愈后峰值与当前资料独立求解一致",
+          (api["latest"]["peak_min"], api["latest"]["peak_max"])
+          == (expect.peak_min, expect.peak_max),
+          f"api=({api['latest']['peak_min']},{api['latest']['peak_max']}) "
+          f"solver=({expect.peak_min},{expect.peak_max})")
+    # 直接改库还原样例，再次查询后结论亦跟随还原
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE readings SET value=1120 WHERE session_id=1 AND gate='in' AND minute=30")
+    conn.commit()
+    conn.close()
+    r = client.get("/api/sessions/1/result")
+    api = r.get_json()
+    check("还原后结论跟随当前资料（110/220）",
+          api["data_hash"] == api["latest"]["input_hash"]
+          and api["latest"]["peak_min"] == 110 and api["latest"]["peak_max"] == 220)
 
     # ---- 汇总 ------------------------------------------------------------
     total = len(CHECKS)

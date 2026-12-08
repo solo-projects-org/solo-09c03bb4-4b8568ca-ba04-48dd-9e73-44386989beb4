@@ -1,12 +1,27 @@
-"""SQLite 持久化：一场核查会话、两路抄表读数、人工点数、核查结论快照。"""
+"""SQLite 持久化：一场核查会话、两路抄表读数、人工点数、核查结论快照。
+
+并发模型（多进程 gunicorn 共用同一 SQLite 数据卷）
+--------------------------------------------------
+* 连接使用自动提交模式（``isolation_level=None``），事务全部显式开启；
+* 写操作一律 ``BEGIN IMMEDIATE``：立即取得库级写锁，把
+  「读当前已生效资料 -> 候选求解 -> 写入资料+新结论」整体串行化。
+  后到者在锁内重新读库，看到的是先入库更正之后的资料，
+  因此两笔相容的更正先后生效、合起来无解时后一笔在求解阶段被退回；
+* 读操作包在显式读事务里：同一次请求的所有查询看到同一份已提交快照，
+  页面/接口不会把「新资料」与「旧结论」拼在一起展示；
+* 开启 WAL 并设置 busy_timeout：读不阻塞写、写不阻塞读，
+  锁竞争时等待释放而不是立即报 database is locked。
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from flask import current_app, g
 
@@ -65,19 +80,22 @@ def now_iso() -> str:
 def init_db(path: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, isolation_level=None)
     try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
-        conn.commit()
     finally:
         conn.close()
 
 
 def get_conn() -> sqlite3.Connection:
     if "db_conn" not in g:
-        conn = sqlite3.connect(current_app.config["VENUE_DB"])
+        conn = sqlite3.connect(current_app.config["VENUE_DB"], isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
         g.db_conn = conn
     return g.db_conn
 
@@ -86,6 +104,52 @@ def close_conn(_exc: BaseException | None = None) -> None:
     conn = g.pop("db_conn", None)
     if conn is not None:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 事务与一致性
+# ---------------------------------------------------------------------------
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """读事务：事务内所有 SELECT 看到同一份已提交快照（WAL 下不阻塞写入）。"""
+    conn.execute("BEGIN")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+@contextmanager
+def write_txn(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """写事务：BEGIN IMMEDIATE 立即取得写锁，串行化并发写入。
+
+    锁内重新读到的必是「先入库」事务提交后的最新资料；本事务的
+    资料行与结论快照要么一起提交、要么一起回滚。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def dataset_hash(in_rows, out_rows, manuals) -> str:
+    """现场资料（两路读数 + 人工点）的规范哈希，用于标识一次已提交快照。"""
+    payload = json.dumps(
+        {
+            "in": sorted((int(m), int(v)) for m, v in in_rows),
+            "out": sorted((int(m), int(v)) for m, v in out_rows),
+            "man": sorted((int(m), int(c)) for m, c in manuals),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
@@ -127,9 +191,10 @@ def get_manuals(conn: sqlite3.Connection, sid: int) -> list[sqlite3.Row]:
     ))
 
 
-def get_latest_verification(conn: sqlite3.Connection, sid: int) -> sqlite3.Row | None:
+def get_latest_ok_verification(conn: sqlite3.Connection, sid: int) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT * FROM verifications WHERE session_id=? ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM verifications WHERE session_id=? AND status='ok' "
+        "ORDER BY id DESC LIMIT 1",
         (sid,),
     ).fetchone()
 
@@ -205,16 +270,21 @@ def create_session(
         "INSERT INTO manual_counts(session_id, minute, count) VALUES (?,?,?)",
         [(sid, m, c) for m, c in manuals],
     )
-    insert_verification(conn, sid, result)
+    insert_verification(
+        conn, sid, result,
+        input_hash=dataset_hash(in_rows, out_rows, manuals),
+    )
     return sid
 
 
 def replace_reading_values(
     conn: sqlite3.Connection, sid: int, gate: str, values: dict[int, int]
 ) -> None:
+    """按分钟覆盖读数；JSON 更正允许补登新分钟，故用 upsert 保证落库。"""
     conn.executemany(
-        "UPDATE readings SET value=? WHERE session_id=? AND gate=? AND minute=?",
-        [(v, sid, gate, m) for m, v in values.items()],
+        "INSERT INTO readings(session_id, gate, minute, value) VALUES (?,?,?,?) "
+        "ON CONFLICT(session_id, gate, minute) DO UPDATE SET value=excluded.value",
+        [(sid, gate, m, v) for m, v in values.items()],
     )
 
 

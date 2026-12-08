@@ -5,6 +5,22 @@
 求出**可达的最低峰值 Pmin 与最高峰值 Pmax**，并各附一条逐分钟人数曲线（SVG，离线可用）。
 网页支持更正读数、增改删人工点数；新数据无解时给出冲突原因，且**不写入、不替换原数据与原结论**。
 
+## 并发与一致性（多进程部署同样成立）
+
+- 所有写操作（上传/更正读数/增改删人工点/重新核查）都在 `BEGIN IMMEDIATE` 写事务内
+  **先重读当时已生效的全部资料**、叠加本次改动求解，再把资料行与新结论快照**同一事务提交**；
+  无解则整体回滚并返回中文冲突原因。
+- 同时提交的两笔更正：**相容则先后生效**；**合起来无解则保留先入库的一笔**，
+  后一笔被退回（HTTP 409）并附冲突说明。
+- 重新核查与更正串行：若更正先入库，核查看到的就是更正后的资料，
+  **按旧资料重算的结果不会成为现行结论**。
+- 场次页与结果接口的每次查询都在**同一读事务**内取资料与结论，
+  页面曲线与人工点标记永远来自同一次已提交快照；结果接口额外返回
+  `data_hash`（资料哈希）与结论的 `input_hash`，两者相等即一致。
+- SQLite 开启 **WAL** + `busy_timeout`：读不阻塞写、写不阻塞读，锁竞争时等待而非报错。
+- 网页读数表单整表提交时，**未改动的分钟以库内当前值为准**（随表单渲染的基准值比对），
+  并发的两笔表单更正不会互相静默覆盖。
+
 ## 快速开始（Docker Compose，推荐）
 
 ```bash
@@ -43,11 +59,11 @@ python -m app                            # 开发服务器，http://localhost:80
 VENUE_DB=$PWD/data/venue.db python -m gunicorn --bind 0.0.0.0:8000 wsgi:app
 ```
 
-运行交付前自检（72 项端到端断言，使用临时数据库）：
+运行交付前自检（79 项端到端断言 + 54 项多进程并发断言，均使用临时数据库）：
 
 ```bash
 bash scripts/run_delivery_check.sh
-# 或：python3 tests/delivery_check.py
+# 或分别：python3 tests/delivery_check.py && python3 tests/concurrency_check.py
 ```
 
 ## 输入数据格式
@@ -101,15 +117,16 @@ minute,reading
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /healthz` | 健康检查 |
-| `GET /api/sessions/<id>/result` | 最近一次与最近一次成功核查的完整结果（峰值、两条曲线、峰值分钟） |
-| `POST /sessions/<id>/verify?format=json` | 重新核查，返回 `{ok, result}` |
+| `GET /api/sessions/<id>/result` | 现行结论（峰值、两条曲线、峰值分钟）+ `data_hash`；`latest.input_hash == data_hash` 即资料与结论同属一次提交 |
+| `POST /sessions/<id>/verify?format=json` | 重新核查（写锁内按当时已生效资料重算），返回 `{ok, result}` |
 | `POST /sessions/<id>/readings?format=json` | 更正读数，body：`{"in":{"60":1265},"out":{...}}`（可只传改动分钟） |
 | `POST /sessions/<id>/manuals?format=json` | 新增/按分钟改点：`{"minute":60,"count":80}` |
 | `POST /manuals/<mid>/update?format=json` | 更正某条人工点：`{"minute":60,"count":80}` |
 | `POST /manuals/<mid>/delete?format=json` | 删除人工点 |
 | `POST /upload?format=json`（multipart） | 上传 `in_file`/`out_file`，成功 201 |
 
-冲突时修改类接口返回 **HTTP 409** 与 `{"ok":false,"conflicts":["…中文原因…"]}`。
+冲突时修改类接口返回 **HTTP 409** 与 `{"ok":false,"conflicts":["…中文原因…"]}`；
+并发下后入库且与先入库更正合起来无解的一笔同样收到 409，先入库的更正保留。
 不带 `?format=json` 时表单流程使用 flash + 302 重定向（PRG）。
 
 ## 实现与算法
@@ -137,23 +154,26 @@ minute,reading
 | `GUNICORN_WORKERS` | `2` | Gunicorn worker 数 |
 
 数据库表：`sessions`（一场数据）、`readings`（session+gate+minute 唯一）、
-`manual_counts`（session+minute 唯一）、`verifications`（每次核查的峰值与曲线 JSON 快照/冲突记录）。
+`manual_counts`（session+minute 唯一）、`verifications`（每次核查的峰值与曲线 JSON 快照，
+`input_hash` 标识结论所依据的资料快照）。数据库以 WAL 模式打开；
+事务与锁策略见 `app/db.py` 与 `app/routes.py` 顶部说明。
 
 ## 目录结构
 
 ```
 app/
   __init__.py      # Flask 应用工厂
-  routes.py        # 页面/上传/更正/人工点/API
+  routes.py        # 页面/上传/更正/人工点/API（写操作 BEGIN IMMEDIATE 串行化）
   solver.py        # 差分约束求解、极值与见证曲线、冲突诊断
   csvio.py         # CSV 解析（整数、表头/BOM 兼容）
-  db.py            # SQLite schema 与读写
+  db.py            # SQLite schema、WAL 连接、读快照/写事务、资料哈希
   charts.py        # 自包含 SVG 曲线图
   seed.py          # 样例播种（幂等）
   templates/       # base / session / welcome / 404 / upload_card
   static/app.css
 sample/            # 随附样例 CSV（进/出读数 + 人工点数）
-tests/delivery_check.py  # 72 项端到端交付核查
+tests/delivery_check.py     # 79 项端到端交付核查
+tests/concurrency_check.py  # 54 项多进程并发核查（gunicorn 2 worker）
 scripts/run_delivery_check.sh
 Dockerfile  docker-compose.yml  entrypoint.sh  requirements.txt  wsgi.py
 DELIVERY.md        # 交付说明：实现内容 / 实测结果 / 未完成项

@@ -1,16 +1,23 @@
 """HTTP 路由：核查页、CSV 上传、读数更正、人工点数增改删、JSON API。
 
-关键行为
---------
-任何对数据的修改（上传/更正读数/增改人工点）都先构造候选数据集并调用
-``solver.solve``：
-* 有解 -> 在同一事务内写入数据行与新的核查结论快照并提交；
-* 无解 -> 返回冲突原因，**不写库**，页面继续展示原数据与最近一次有效结论。
+并发与一致性语义（多进程部署下同样成立）
+----------------------------------------
+* 任何写操作（上传/更正读数/增改删人工点/重新核查）都在
+  ``db.write_txn``（BEGIN IMMEDIATE）内执行：先在锁内重新读出
+  **当时已生效** 的全部现场资料，叠加本次改动构造候选并 ``solver.solve``：
+  - 有解 -> 同一事务内写入资料行与新的核查结论快照并提交（两者一起生效）；
+  - 无解 -> 回滚，返回冲突原因；库内保留先入库的更正与最近一次有效结论。
+  因此同时提交的两笔更正：相容则先后生效；合起来无解则先入库的保留、
+  后一笔被退回并附冲突说明。
+* 重新核查同样在写锁内读数、求解、落结论；若更正先入库，核查看到的就是
+  更正后的资料，按旧资料重算的结果不可能成为现行结论。
+* 场次页与结果接口先 ``ensure_fresh_verification``（修复升级前遗留的
+  资料/结论不一致），再在同一读事务内取数渲染：每次查询只使用同一次
+  已提交的资料与结论。
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime
 
@@ -63,7 +70,13 @@ def request_json_body() -> dict | None:
 
 
 def candidate_readings(conn, sid: int, body: dict | None) -> dict[str, list[Reading]]:
-    """以库中现有读数为底，用提交的新值覆盖，返回候选两路读数。"""
+    """以库中**当前**读数为底，用本次提交真正改动的分钟覆盖，返回候选两路读数。
+
+    表单是整表提交：借助随表单渲染的 ``base_<gate>_<分钟>`` 隐藏域识别
+    用户实际改动的分钟——与渲染基准相同的字段视为未改动，保留库内当前值
+    （可能已被并发更正），这样两笔改不同分钟的表单更正可以先后生效，
+    而不是后提交的整表把先入库的更正静默冲掉。
+    """
     current = dbmod.get_readings(conn, sid)
     overrides: dict[str, dict[int, int]] = {"in": {}, "out": {}}
 
@@ -81,10 +94,20 @@ def candidate_readings(conn, sid: int, body: dict | None) -> dict[str, list[Read
         for gate in ("in", "out"):
             for minute, _old in current[gate]:
                 field = f"val_{gate}_{minute}"
-                if field in request.form:
-                    overrides[gate][minute] = parse_int_token(
-                        request.form[field], f"{GATE_NAME[gate]}第 {minute} 分钟读数"
-                    )
+                if field not in request.form:
+                    continue
+                value = parse_int_token(
+                    request.form[field], f"{GATE_NAME[gate]}第 {minute} 分钟读数"
+                )
+                base_tok = request.form.get(f"base_{gate}_{minute}")
+                if base_tok is not None:
+                    try:
+                        unchanged = int(base_tok.strip(), 10) == value
+                    except ValueError:
+                        unchanged = False  # 基准损坏：按显式提交值处理
+                    if unchanged:
+                        continue
+                overrides[gate][minute] = value
 
     candidate: dict[str, list[Reading]] = {}
     for gate in ("in", "out"):
@@ -173,6 +196,7 @@ def build_verification_view(vrow, manuals: list[ManualPoint]) -> dict | None:
         "id": vrow["id"],
         "created_at": vrow["created_at"],
         "status": vrow["status"],
+        "input_hash": vrow["input_hash"],
         "T": vrow["T"],
         "peak_min": vrow["peak_min"],
         "peak_max": vrow["peak_max"],
@@ -223,16 +247,57 @@ def minute_table_rows(view: dict | None, manuals: list[ManualPoint]) -> list[dic
 
 
 def input_hash(in_rows, out_rows, manuals) -> str:
-    payload = json.dumps(
-        {
-            "in": [(r.minute, r.value) for r in sorted(in_rows, key=lambda r: r.minute)],
-            "out": [(r.minute, r.value) for r in sorted(out_rows, key=lambda r: r.minute)],
-            "man": [(m.minute, m.count) for m in sorted(manuals, key=lambda m: m.minute)],
-        },
-        ensure_ascii=False,
-        sort_keys=True,
+    return dbmod.dataset_hash(
+        [(r.minute, r.value) for r in in_rows],
+        [(r.minute, r.value) for r in out_rows],
+        [(m.minute, m.count) for m in manuals],
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def snapshot_data(conn, sid: int) -> tuple[list[Reading], list[Reading], list[ManualPoint]]:
+    """在调用方的事务内读取一场当前已生效的全部现场资料。"""
+    in_rows, out_rows = readings_from_db(conn, sid)
+    manuals = manual_points_from_rows(dbmod.get_manuals(conn, sid))
+    return in_rows, out_rows, manuals
+
+
+def result_payload_from_row(row) -> dict:
+    """把库存结论快照还原成与 ``SolveResult.to_dict()`` 相同的结构。"""
+    def loads(col: str):
+        value = row[col]
+        return json.loads(value) if value else []
+
+    return {
+        "T": row["T"],
+        "peak_min": row["peak_min"],
+        "peak_max": row["peak_max"],
+        "curve_min": loads("curve_min"),
+        "curve_max": loads("curve_max"),
+        "peak_min_minutes": loads("peak_min_minutes"),
+        "peak_max_minutes": loads("peak_max_minutes"),
+        "upper_bounds": loads("upper_bounds"),
+    }
+
+
+def ensure_fresh_verification(conn, sid: int) -> None:
+    """保证库内最新成功结论与当前资料属于同一次提交。
+
+    正常路径下所有写操作已把「资料 + 结论」原子提交，这里总是空操作；
+    它修复的是升级前旧版本可能留下的不一致（旧结论盖在更新资料上、
+    或旧结论缺少资料哈希）：按当前资料重算并补写一条结论。
+    """
+    with dbmod.write_txn(conn):
+        if dbmod.get_session(conn, sid) is None:
+            return
+        in_rows, out_rows, manuals = snapshot_data(conn, sid)
+        row = dbmod.get_latest_ok_verification(conn, sid)
+        if row is not None and row["input_hash"] == input_hash(in_rows, out_rows, manuals):
+            return
+        try:
+            result = solve(in_rows, out_rows, manuals)
+        except ConflictError:
+            return  # 遗留资料本身无解：保留现状，页面继续展示最近一次有效结论
+        store_result(conn, sid, result, in_rows, out_rows, manuals)
 
 
 def store_result(conn, sid: int, result, in_rows, out_rows, manuals) -> int:
@@ -251,10 +316,10 @@ def conflict_response(exc: ConflictError, endpoint: str, **kwargs):
     return redirect(url_for(endpoint, **kwargs))
 
 
-def success_json_or_redirect(result: object, sid: int, flash_msg: str, anchor: str = "result"):
+def success_json_or_redirect(result_payload: dict, sid: int, flash_msg: str, anchor: str = "result"):
     flash(flash_msg, "success")
     if wants_json():
-        return jsonify({"ok": True, "session_id": sid, "result": result.to_dict()})
+        return jsonify({"ok": True, "session_id": sid, "result": result_payload})
     return redirect(url_for("venue.session_detail", sid=sid, _anchor=anchor))
 
 
@@ -278,7 +343,8 @@ def inject_nav_sessions():
 @bp.get("/")
 def index():
     conn = dbmod.get_conn()
-    sessions = dbmod.list_sessions(conn)
+    with dbmod.read_snapshot(conn):
+        sessions = dbmod.list_sessions(conn)
     if sessions:
         return redirect(url_for("venue.session_detail", sid=sessions[0]["id"]))
     return render_template("welcome.html")
@@ -287,20 +353,17 @@ def index():
 @bp.get("/sessions/<int:sid>")
 def session_detail(sid: int):
     conn = dbmod.get_conn()
-    session = dbmod.get_session(conn, sid)
-    if session is None:
-        abort(404)
-    reading_map = dbmod.get_readings(conn, sid)
-    manual_rows = dbmod.get_manuals(conn, sid)
-    manuals = manual_points_from_rows(manual_rows)
+    ensure_fresh_verification(conn, sid)
+    with dbmod.read_snapshot(conn):
+        session = dbmod.get_session(conn, sid)
+        if session is None:
+            abort(404)
+        reading_map = dbmod.get_readings(conn, sid)
+        manual_rows = dbmod.get_manuals(conn, sid)
+        ok_row = dbmod.get_latest_ok_verification(conn, sid)
 
-    latest = build_verification_view(dbmod.get_latest_verification(conn, sid), manuals)
-    last_ok_row = conn.execute(
-        "SELECT * FROM verifications WHERE session_id=? AND status='ok' "
-        "ORDER BY id DESC LIMIT 1",
-        (sid,),
-    ).fetchone()
-    last_ok = build_verification_view(last_ok_row, manuals)
+    manuals = manual_points_from_rows(manual_rows)
+    view = build_verification_view(ok_row, manuals)
 
     return render_template(
         "session.html",
@@ -308,9 +371,9 @@ def session_detail(sid: int):
         in_rows=reading_map["in"],
         out_rows=reading_map["out"],
         manual_rows=manual_rows,
-        latest=latest,
-        last_ok=last_ok,
-        table_rows=minute_table_rows(last_ok or latest, manuals),
+        latest=view,
+        last_ok=view,
+        table_rows=minute_table_rows(view, manuals),
         max_minute=180,
     )
 
@@ -355,16 +418,16 @@ def upload():
         return conflict_response(exc, "venue.index")
 
     conn = dbmod.get_conn()
-    sid = dbmod.create_session(
-        conn,
-        name=name,
-        note="网页上传的进/出闸累计读数；人工点数可在核查页增改。",
-        in_rows=[(r.minute, r.value) for r in in_rows],
-        out_rows=[(r.minute, r.value) for r in out_rows],
-        manuals=[],
-        result=result,
-    )
-    conn.commit()
+    with dbmod.write_txn(conn):
+        sid = dbmod.create_session(
+            conn,
+            name=name,
+            note="网页上传的进/出闸累计读数；人工点数可在核查页增改。",
+            in_rows=[(r.minute, r.value) for r in in_rows],
+            out_rows=[(r.minute, r.value) for r in out_rows],
+            manuals=[],
+            result=result,
+        )
     msg = (
         f"新会话「{name}」已上传并核查：最低可达峰值 {result.peak_min} 人，"
         f"最高可达峰值 {result.peak_max} 人。可继续添加人工点数复核。"
@@ -381,24 +444,34 @@ def upload():
 
 @bp.post("/sessions/<int:sid>/verify")
 def verify_session(sid: int):
+    """显式重新核查：写锁内读取当前已生效资料再求解。
+
+    若更正与本请求并发，谁先入库谁先生效；本请求看到的必是锁到手时
+    的最新资料，因此按旧资料重算的结果不会成为现行结论。
+    资料自上次结论以来未变化时直接复用现行结论（幂等，不重复落快照）。
+    """
     conn = dbmod.get_conn()
-    if dbmod.get_session(conn, sid) is None:
-        abort(404)
-    in_rows, out_rows = readings_from_db(conn, sid)
-    manuals = manual_points_from_rows(dbmod.get_manuals(conn, sid))
     try:
-        result = solve(in_rows, out_rows, manuals)
-        store_result(conn, sid, result, in_rows, out_rows, manuals)
-        conn.commit()
+        with dbmod.write_txn(conn):
+            if dbmod.get_session(conn, sid) is None:
+                abort(404)
+            in_rows, out_rows, manuals = snapshot_data(conn, sid)
+            row = dbmod.get_latest_ok_verification(conn, sid)
+            if row is not None and row["input_hash"] == input_hash(in_rows, out_rows, manuals):
+                payload = result_payload_from_row(row)
+            else:
+                result = solve(in_rows, out_rows, manuals)
+                store_result(conn, sid, result, in_rows, out_rows, manuals)
+                payload = result.to_dict()
     except ConflictError as exc:
         return conflict_response(exc, "venue.session_detail", sid=sid)
     msg = (
-        f"峰值核查完成：可达最低峰值 {result.peak_min} 人"
-        f"（第 {', '.join(map(str, result.peak_min_minutes))} 分钟末）；"
-        f"可达最高峰值 {result.peak_max} 人"
-        f"（第 {', '.join(map(str, result.peak_max_minutes))} 分钟末）。"
+        f"峰值核查完成：可达最低峰值 {payload['peak_min']} 人"
+        f"（第 {', '.join(map(str, payload['peak_min_minutes']))} 分钟末）；"
+        f"可达最高峰值 {payload['peak_max']} 人"
+        f"（第 {', '.join(map(str, payload['peak_max_minutes']))} 分钟末）。"
     )
-    return success_json_or_redirect(result, sid, msg)
+    return success_json_or_redirect(payload, sid, msg)
 
 
 # ---------------------------------------------------------------------------
@@ -408,30 +481,31 @@ def verify_session(sid: int):
 @bp.post("/sessions/<int:sid>/readings")
 def update_readings(sid: int):
     conn = dbmod.get_conn()
-    if dbmod.get_session(conn, sid) is None:
-        abort(404)
     body = request_json_body()
     try:
-        candidate = candidate_readings(conn, sid, body)
-        manuals = manual_points_from_rows(dbmod.get_manuals(conn, sid))
-        result = solve(candidate["in"], candidate["out"], manuals)
-        # 候选有解：同一事务更新读数 + 写结论
-        dbmod.replace_reading_values(
-            conn, sid, "in", {r.minute: r.value for r in candidate["in"]}
-        )
-        dbmod.replace_reading_values(
-            conn, sid, "out", {r.minute: r.value for r in candidate["out"]}
-        )
-        store_result(conn, sid, result, candidate["in"], candidate["out"], manuals)
-        conn.commit()
+        with dbmod.write_txn(conn):
+            if dbmod.get_session(conn, sid) is None:
+                abort(404)
+            # 锁内重读：候选 = 当时已生效的其余资料 + 本次改动
+            candidate = candidate_readings(conn, sid, body)
+            manuals = manual_points_from_rows(dbmod.get_manuals(conn, sid))
+            result = solve(candidate["in"], candidate["out"], manuals)
+            # 候选有解：同一事务更新读数 + 写结论，两者一起生效
+            dbmod.replace_reading_values(
+                conn, sid, "in", {r.minute: r.value for r in candidate["in"]}
+            )
+            dbmod.replace_reading_values(
+                conn, sid, "out", {r.minute: r.value for r in candidate["out"]}
+            )
+            store_result(conn, sid, result, candidate["in"], candidate["out"], manuals)
+            payload = result.to_dict()
     except ConflictError as exc:
-        conn.rollback()
         return conflict_response(exc, "venue.session_detail", sid=sid)
     msg = (
         f"读数更正已保存并重新核查：最低可达峰值 {result.peak_min} 人，"
         f"最高可达峰值 {result.peak_max} 人。"
     )
-    return success_json_or_redirect(result, sid, msg)
+    return success_json_or_redirect(payload, sid, msg)
 
 
 # ---------------------------------------------------------------------------
@@ -441,71 +515,71 @@ def update_readings(sid: int):
 @bp.post("/sessions/<int:sid>/manuals")
 def add_manual(sid: int):
     conn = dbmod.get_conn()
-    if dbmod.get_session(conn, sid) is None:
-        abort(404)
     override = parse_manual_override(request_json_body())
     try:
-        candidate = candidate_manuals(conn, sid, override)
-        in_rows, out_rows = readings_from_db(conn, sid)
-        result = solve(in_rows, out_rows, candidate)
-        dbmod.upsert_manual(conn, sid, override.minute, override.count)
-        store_result(conn, sid, result, in_rows, out_rows, candidate)
-        conn.commit()
+        with dbmod.write_txn(conn):
+            if dbmod.get_session(conn, sid) is None:
+                abort(404)
+            candidate = candidate_manuals(conn, sid, override)
+            in_rows, out_rows = readings_from_db(conn, sid)
+            result = solve(in_rows, out_rows, candidate)
+            dbmod.upsert_manual(conn, sid, override.minute, override.count)
+            store_result(conn, sid, result, in_rows, out_rows, candidate)
+            payload = result.to_dict()
     except ConflictError as exc:
-        conn.rollback()
         return conflict_response(exc, "venue.session_detail", sid=sid)
     msg = f"人工点数已保存（第 {override.minute} 分钟 {override.count} 人）并重新核查。"
-    return success_json_or_redirect(result, sid, msg, anchor="manuals")
+    return success_json_or_redirect(payload, sid, msg, anchor="manuals")
 
 
 @bp.post("/manuals/<int:mid>/update")
 def update_manual(mid: int):
     conn = dbmod.get_conn()
-    row = dbmod.get_manual(conn, mid)
-    if row is None:
-        abort(404)
-    sid = row["session_id"]
     override = parse_manual_override(request_json_body())
     try:
-        candidate = candidate_manuals(conn, sid, override, exclude_id=mid)
-        in_rows, out_rows = readings_from_db(conn, sid)
-        result = solve(in_rows, out_rows, candidate)
-        # 目标分钟若已被另一条记录占用，candidate 已按分钟合并：
-        # upsert 更新目标行；被编辑的旧行 mid 仅在分钟确实改变时删除。
-        dbmod.upsert_manual(conn, sid, override.minute, override.count)
-        conn.execute("DELETE FROM manual_counts WHERE id=? AND minute<>?",
-                    (mid, override.minute))
-        store_result(conn, sid, result, in_rows, out_rows, candidate)
-        conn.commit()
+        with dbmod.write_txn(conn):
+            row = dbmod.get_manual(conn, mid)
+            if row is None:
+                abort(404)
+            sid = row["session_id"]
+            candidate = candidate_manuals(conn, sid, override, exclude_id=mid)
+            in_rows, out_rows = readings_from_db(conn, sid)
+            result = solve(in_rows, out_rows, candidate)
+            # 目标分钟若已被另一条记录占用，candidate 已按分钟合并：
+            # upsert 更新目标行；被编辑的旧行 mid 仅在分钟确实改变时删除。
+            dbmod.upsert_manual(conn, sid, override.minute, override.count)
+            conn.execute("DELETE FROM manual_counts WHERE id=? AND minute<>?",
+                        (mid, override.minute))
+            store_result(conn, sid, result, in_rows, out_rows, candidate)
+            payload = result.to_dict()
     except ConflictError as exc:
-        conn.rollback()
         return conflict_response(exc, "venue.session_detail", sid=sid)
     msg = f"人工点数已更正（第 {override.minute} 分钟 {override.count} 人）并重新核查。"
-    return success_json_or_redirect(result, sid, msg, anchor="manuals")
+    return success_json_or_redirect(payload, sid, msg, anchor="manuals")
 
 
 @bp.post("/manuals/<int:mid>/delete")
 def delete_manual(mid: int):
     conn = dbmod.get_conn()
-    row = dbmod.get_manual(conn, mid)
-    if row is None:
-        abort(404)
-    sid = row["session_id"]
     try:
-        manuals = [
-            ManualPoint(m["minute"], m["count"])
-            for m in dbmod.get_manuals(conn, sid) if m["id"] != mid
-        ]
-        in_rows, out_rows = readings_from_db(conn, sid)
-        result = solve(in_rows, out_rows, manuals)
-        dbmod.delete_manual(conn, mid)
-        store_result(conn, sid, result, in_rows, out_rows, manuals)
-        conn.commit()
+        with dbmod.write_txn(conn):
+            row = dbmod.get_manual(conn, mid)
+            if row is None:
+                abort(404)
+            sid = row["session_id"]
+            manuals = [
+                ManualPoint(m["minute"], m["count"])
+                for m in dbmod.get_manuals(conn, sid) if m["id"] != mid
+            ]
+            in_rows, out_rows = readings_from_db(conn, sid)
+            result = solve(in_rows, out_rows, manuals)
+            dbmod.delete_manual(conn, mid)
+            store_result(conn, sid, result, in_rows, out_rows, manuals)
+            payload = result.to_dict()
     except ConflictError as exc:
-        conn.rollback()
         return conflict_response(exc, "venue.session_detail", sid=sid)
     msg = "人工点数已删除并重新核查。"
-    return success_json_or_redirect(result, sid, msg, anchor="manuals")
+    return success_json_or_redirect(payload, sid, msg, anchor="manuals")
 
 
 # ---------------------------------------------------------------------------
@@ -514,23 +588,27 @@ def delete_manual(mid: int):
 
 @bp.get("/api/sessions/<int:sid>/result")
 def api_result(sid: int):
+    """结果查询：同一读事务内取资料与结论，响应只描述一次已提交的快照。
+
+    ``data_hash`` 是本次读到的现场资料哈希，``latest.input_hash`` 是结论
+    所依据资料的哈希；两者相等即「结论与资料来自同一次提交」。
+    """
     conn = dbmod.get_conn()
-    session = dbmod.get_session(conn, sid)
-    if session is None:
-        abort(404)
-    manuals = manual_points_from_rows(dbmod.get_manuals(conn, sid))
-    latest = build_verification_view(dbmod.get_latest_verification(conn, sid), manuals)
-    last_ok_row = conn.execute(
-        "SELECT * FROM verifications WHERE session_id=? AND status='ok' "
-        "ORDER BY id DESC LIMIT 1",
-        (sid,),
-    ).fetchone()
-    last_ok = build_verification_view(last_ok_row, manuals)
+    ensure_fresh_verification(conn, sid)
+    with dbmod.read_snapshot(conn):
+        session = dbmod.get_session(conn, sid)
+        if session is None:
+            abort(404)
+        in_rows, out_rows, manuals = snapshot_data(conn, sid)
+        ok_row = dbmod.get_latest_ok_verification(conn, sid)
+        data_hash = input_hash(in_rows, out_rows, manuals)
+    view = build_verification_view(ok_row, manuals)
     return jsonify({
         "ok": True,
         "session": {"id": sid, "name": session["name"], "created_at": session["created_at"]},
-        "latest": _public_view(latest),
-        "last_ok": _public_view(last_ok),
+        "data_hash": data_hash,
+        "latest": _public_view(view),
+        "last_ok": _public_view(view),
     })
 
 
